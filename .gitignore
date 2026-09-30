@@ -4,3 +4,11 @@ node_modules/
 plan.json
 plan.csv
 .venv/
+
+# 门诊号池含真实号码，按 README「不发布真实患者样本号码」的合规模型排除。
+# 该文件已移出仓库，落地为 idgen.js 读取的防碰撞黑名单：
+#   ~/.config/gspb-AI/blacklist.csv
+# 此处保留规则，防止将来误把号池文件放回仓库根目录。
+门诊号码列表.csv
+门诊号码列表*.csv
+blacklist.csv
