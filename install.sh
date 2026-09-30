@@ -99,7 +99,7 @@ LINKED_PATHS=()
 #   - 全部按 realpath 去重（如 ~/.claude → ~/.local/share/claude）。
 AGENT_SKILL_DIRS=(
   "$HOME/.agents/skills"                 # universal，允许创建
-  "$HOME/Projects/.agents/skills"        # 项目级，允许创建
+  "$ROOT/.agents/skills"                 # 项目级（自身仓库），允许创建
   "$HOME/.claude/skills"                 # Claude Code
   "$HOME/.codex/skills"                  # Codex
   "$HOME/.codebuddy/skills"              # CodeBuddy
@@ -114,7 +114,7 @@ AGENT_SKILL_DIRS=(
 # 允许自动创建的目标（其余必须已存在）
 CREATABLE_DIRS=(
   "$HOME/.agents/skills"
-  "$HOME/Projects/.agents/skills"
+  "$ROOT/.agents/skills"
 )
 
 is_creatable() {
@@ -139,6 +139,9 @@ for target_dir in "${AGENT_SKILL_DIRS[@]}"; do
       mkdir -p "$(readlink "$parent_dir")" 2>/dev/null || true
     fi
     mkdir -p "$target_dir" 2>/dev/null || continue
+    if [ "$target_dir" = "$ROOT/.agents/skills" ] && [ ! -e "$ROOT/.claude" ]; then
+      ln -sfn .agents "$ROOT/.claude" 2>/dev/null || true
+    fi
   fi
 
   # 按真实路径去重：~/.claude/skills 与 ~/.local/share/claude/skills 是同一处
