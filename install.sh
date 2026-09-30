@@ -87,41 +87,76 @@ fi
 
 LINKED_PATHS=()
 
-# 覆盖所有主流 Agent 与 WorkBuddy / CodeBuddy / Claude 技能目录
-CANDIDATE_DIRS=(
+# ── Agent 目标白名单 ────────────────────────────────────────────────
+# 铁律：禁止通配遍历（曾经这里是 `for d in "$HOME/.local/share"/*/skills`）。
+# 通配会为「本机并未安装」的 Agent 创建 skills 目录，而后续工具常以
+# 「该目录是否存在」推断「该 Agent 是否已安装」，于是幽灵目录被误判为已安装，
+# 并持续被写入 —— 一次通配安装会造成自我繁殖的目录污染。
+#
+# 现规则：只写入「本机确实在用」的 Agent 技能目录。
+#   - universal（~/.agents/skills）：通用约定，允许创建；
+#   - 其余：仅当目录【已存在】时才写入，绝不新建；
+#   - 全部按 realpath 去重（如 ~/.claude → ~/.local/share/claude）。
+AGENT_SKILL_DIRS=(
+  "$HOME/.agents/skills"                 # universal，允许创建
+  "$HOME/Projects/.agents/skills"        # 项目级，允许创建
+  "$HOME/.claude/skills"                 # Claude Code
+  "$HOME/.codex/skills"                  # Codex
+  "$HOME/.codebuddy/skills"              # CodeBuddy
+  "$HOME/.workbuddy/skills"              # WorkBuddy（gspb 场景常用）
+  "$HOME/.hermes/skills"                 # Hermes
+  "$HOME/.continue/skills"               # Continue
+  "$HOME/.copilot/skills"                # Copilot CLI 个人目录（文档口径）
+  "$HOME/.gemini/skills"                 # Gemini CLI
+  "$HOME/.cursor/skills"                 # Cursor
+)
+
+# 允许自动创建的目标（其余必须已存在）
+CREATABLE_DIRS=(
   "$HOME/.agents/skills"
-  "$HOME/.claude/skills"
-  "$HOME/.workbuddy/skills"
-  "$HOME/.codebuddy/skills"
   "$HOME/Projects/.agents/skills"
 )
 
-# 动态扩展 ~/.local/share/*/skills
-if [ -d "$HOME/.local/share" ]; then
-  for d in "$HOME/.local/share"/*/skills; do
-    if [ -d "$d" ]; then
-      CANDIDATE_DIRS+=("$d")
-    fi
+is_creatable() {
+  local want="$1" c
+  for c in "${CREATABLE_DIRS[@]}"; do
+    [ "$want" = "$c" ] && return 0
   done
-fi
+  return 1
+}
 
-for target_dir in "${CANDIDATE_DIRS[@]}"; do
-  if [ -L "$target_dir" ] && [ ! -e "$target_dir" ]; then
-    target_dest=$(readlink "$target_dir")
-    mkdir -p "$target_dest" 2>/dev/null || true
-  fi
-  parent_dir="$(dirname "$target_dir")"
-  if [ -L "$parent_dir" ] && [ ! -e "$parent_dir" ]; then
-    parent_dest=$(readlink "$parent_dir")
-    mkdir -p "$parent_dest" 2>/dev/null || true
-  fi
+SEEN_REALPATHS=""
 
-  if mkdir -p "$target_dir" 2>/dev/null; then
-    if ln -sfn "$SKILL_SRC" "$target_dir/gspb-ai" 2>/dev/null; then
-      LINKED_PATHS+=("$target_dir/gspb-ai")
+for target_dir in "${AGENT_SKILL_DIRS[@]}"; do
+  # 已存在 → 正常处理；不存在且不在白名单的「可创建」集合 → 跳过（不造幽灵目录）
+  if [ ! -d "$target_dir" ]; then
+    if ! is_creatable "$target_dir"; then
+      continue
     fi
+    # 允许创建时，先补齐 XDG 委派的符号链接父目录
+    parent_dir="$(dirname "$target_dir")"
+    if [ -L "$parent_dir" ] && [ ! -e "$parent_dir" ]; then
+      mkdir -p "$(readlink "$parent_dir")" 2>/dev/null || true
+    fi
+    mkdir -p "$target_dir" 2>/dev/null || continue
+  fi
+
+  # 按真实路径去重：~/.claude/skills 与 ~/.local/share/claude/skills 是同一处
+  real_target="$(cd "$target_dir" 2>/dev/null && pwd -P)" || continue
+  case " $SEEN_REALPATHS " in
+    *" $real_target "*) continue ;;
+  esac
+  SEEN_REALPATHS="$SEEN_REALPATHS $real_target"
+
+  if ln -sfn "$SKILL_SRC" "$target_dir/gspb-ai" 2>/dev/null; then
+    LINKED_PATHS+=("$target_dir/gspb-ai")
   fi
 done
+
+if [ "${#LINKED_PATHS[@]}" -eq 0 ]; then
+  echo "⚠️ 未找到任何可写入的 Agent 技能目录，请确认至少安装了以下之一：Claude Code / Codex / CodeBuddy / Hermes。" >&2
+  exit 1
+fi
 
 echo "=================================================================="
 echo "🎉 gspb-AI 规培手册补录技能已安装就绪！"
