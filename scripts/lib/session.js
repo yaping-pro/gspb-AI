@@ -382,6 +382,19 @@ async function runPlan(P) {
     root: P.root
   });
 
+  // 日期守卫：不允许任何超出轮转窗口或晚于今天的日期
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const futureDates = plan.items.filter(it => it.date > todayStr);
+  if (futureDates.length > 0) {
+    throw new Error(`❌ 计划中有 ${futureDates.length} 条日期晚于今天（${todayStr}），已中止。请检查时间窗参数（-w）。`);
+  }
+  if (plan.window.start && plan.window.end) {
+    const outside = plan.items.filter(it => it.date < plan.window.start || it.date > plan.window.end);
+    if (outside.length > 0) {
+      throw new Error(`❌ 计划中有 ${outside.length} 条日期超出轮转窗口（${plan.window.start}~${plan.window.end}），已中止。`);
+    }
+  }
+
   // 输出顺序固定为汇总表在前、明细表在后
   console.log(renderQuotaSummary(scan, plan));
   console.log(renderPlanMarkdown(plan));
