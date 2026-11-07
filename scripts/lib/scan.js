@@ -55,15 +55,17 @@ const SCAN_ALL_DEPARTMENT_GAPS = `(() => {
 
 // 桌面：点指定行名的行内 手动录入（只开窗，不填）。
 const CLICK_DESKTOP = `(name) => {
+  let matched = 0;
   for (const tr of Array.from(document.querySelectorAll('.vxe-body--row'))) {
     const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim().replace(/\\s+/g, ' '));
-    if (tds.some(c => c === name || c.includes(name))) {
-      const btn = Array.from(tr.querySelectorAll('button')).find(b => (b.innerText || '').includes('手动录入'));
-      if (btn) { btn.click(); return 'clicked'; }
-      return 'btn-not-found';
-    }
+    if (!tds.some(c => c === name || c.includes(name))) continue;
+    const tb0 = tr.closest('.vxe-table');
+    if (tb0) { const r0 = tb0.getBoundingClientRect(); if (!(r0.width > 0 && r0.height > 0)) continue; }
+    matched++;
+    const btn = Array.from(tr.querySelectorAll('button')).find(b => (b.innerText || '').includes('手动录入'));
+    if (btn) { btn.click(); return 'clicked'; }
   }
-  return 'row-not-found';
+  return matched ? 'btn-not-found' : 'row-not-found';
 }`;
 
 // list 页：按表头文字取目标科室行（时间窗/记录深链发现用），只读。
@@ -110,36 +112,6 @@ const CLICK_ROW_EDIT = `(oldIdentifier) => {
   }
   return 'row-not-found';
 }`;
-
-// 明细表单：读取当前活动编辑弹窗的姓名与住院号。
-const READ_EDIT_INNER = `(() => {
-  let top = null;
-  for (const d of Array.from(document.querySelectorAll('.v-dialog--active'))) {
-    if (d.querySelector('input[placeholder=\"患者姓名\"]')) { top = d; break; }
-  }
-  if (!top) return JSON.stringify({ error: 'no-inner-dialog' });
-  const g = ph => {
-    const el = top.querySelector('input[placeholder=\"' + ph + '\"]');
-    return el ? el.value : '';
-  };
-  return JSON.stringify({
-    name: g('患者姓名'),
-    id: g('住院号'),
-    date: g('检查日期') || g('手术/操作日期'),
-    diagOrOp: g('主要诊断') || g('手术/操作名称')
-  });
-})()`;
-
-// 安全关闭：若内层编辑表单在提交后未自动关闭，仅关闭内层的 退出 按钮。
-const CLOSE_INNER_DIALOG = `(() => {
-  for (const d of Array.from(document.querySelectorAll('.v-dialog--active'))) {
-    if (d.querySelector('input[placeholder=\"患者姓名\"]')) {
-      const b = Array.from(d.querySelectorAll('button')).find(x => (x.innerText || '').trim() === '退出');
-      if (b) { b.click(); return 'inner-closed'; }
-    }
-  }
-  return 'no-inner-to-close';
-})()`;
 
 // 身份读取：遍历 div,span，返回首个匹配姓名+工号标记的文本
 const READ_IDENTITY = `(() => {
@@ -227,13 +199,26 @@ const CLICK_ROW_ACTION = `(dept) => {
   return 'row-not-found';
 }`;
 
+// 定位录入弹窗：优先匹配标题/正文含指定行名的活动弹窗，避免残留弹窗串台
+const FIND_EDIT_DIALOG = `
+  (function (rowName) {
+    const all = Array.from(document.querySelectorAll('.v-dialog--active'))
+      .filter(d => d.querySelector('input[placeholder="患者姓名"]'));
+    if (rowName) {
+      const hit = all.find(d => (d.innerText || '').includes(rowName));
+      if (hit) return hit;
+    }
+    return all[0] || null;
+  })
+`;
+
 // 填入活动编辑弹窗的四项必填
 const FILL_EDIT_FORM = `(formData) => {
-  let top = null;
-  for (const d of Array.from(document.querySelectorAll('.v-dialog--active'))) {
-    if (d.querySelector('input[placeholder=\"患者姓名\"]')) { top = d; break; }
-  }
+  const top = (${FIND_EDIT_DIALOG})(formData.rowName);
   if (!top) return JSON.stringify({ error: 'no-inner-dialog' });
+  if (formData.rowName && !(top.innerText || '').includes(formData.rowName)) {
+    return JSON.stringify({ error: 'wrong-dialog' });
+  }
 
   const setField = (ph, val) => {
     const el = top.querySelector('input[placeholder=\"' + ph + '\"]');
@@ -260,40 +245,64 @@ const FILL_EDIT_FORM = `(formData) => {
   return JSON.stringify({ success: true });
 }`;
 
+// 读取活动编辑弹窗的四项值（按行名定位，未命中回落到首个弹窗）
+const READ_EDIT_INNER = `(rowName) => {
+  const top = (${FIND_EDIT_DIALOG})(rowName);
+  if (!top) return JSON.stringify({ error: 'no-inner-dialog' });
+  const g = ph => {
+    const el = top.querySelector('input[placeholder=\"' + ph + '\"]');
+    return el ? el.value : '';
+  };
+  return JSON.stringify({
+    header: ((top.innerText || '').split('\\n').find(l => l.trim()) || '').trim(),
+    name: g('患者姓名'),
+    id: g('住院号'),
+    date: g('检查日期') || g('手术/操作日期'),
+    diagOrOp: g('主要诊断') || g('手术/操作名称')
+  });
+}`;
+
 // 点击活动弹窗内的 提交 按钮
-const CLICK_INNER_SUBMIT = `(() => {
-  for (const d of Array.from(document.querySelectorAll('.v-dialog--active'))) {
-    if (d.querySelector('input[placeholder=\"患者姓名\"]')) {
-      const b = Array.from(d.querySelectorAll('button')).find(x => (x.innerText || '').trim() === '提交');
-      if (b) { b.click(); return 'submitted'; }
-      return 'submit-btn-not-found';
-    }
-  }
-  return 'no-inner-dialog';
-})()`;
+const CLICK_INNER_SUBMIT = `(rowName) => {
+  const top = (${FIND_EDIT_DIALOG})(rowName);
+  if (!top) return 'no-inner-dialog';
+  const b = Array.from(top.querySelectorAll('button')).find(x => (x.innerText || '').trim() === '提交');
+  if (b) { b.click(); return 'submitted'; }
+  return 'submit-btn-not-found';
+}`;
 
 // 检查活动弹窗是否仍处于打开状态
-const IS_INNER_DIALOG_OPEN = `(() => {
-  for (const d of Array.from(document.querySelectorAll('.v-dialog--active'))) {
-    if (d.querySelector('input[placeholder=\"患者姓名\"]')) return true;
+const IS_INNER_DIALOG_OPEN = `(rowName) => {
+  const top = (${FIND_EDIT_DIALOG})(rowName);
+  return Boolean(top);
+}`;
+
+// 关闭所有残留的录入弹窗（逐个点 退出，最多 count 次）
+const CLOSE_EDIT_DIALOGS = `(count) => {
+  let n = 0;
+  for (let i = 0; i < (count || 5); i++) {
+    const d = (${FIND_EDIT_DIALOG})(null);
+    if (!d) break;
+    const b = Array.from(d.querySelectorAll('button')).find(x => (x.innerText || '').trim() === '退出');
+    if (!b) break;
+    b.click();
+    n++;
   }
-  return false;
-})()`;
+  return n;
+}`;
 
 // 获取指定主表行当前的 实际完成例数
 const GET_ROW_DONE_COUNT = `(name) => {
   for (const tr of Array.from(document.querySelectorAll('.vxe-body--row'))) {
     const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim().replace(/\\s+/g, ' '));
-    if (tds.some(c => c === name || c.includes(name))) {
-      const tb = tr.closest('.vxe-table');
-      if (tb) {
-        const headers = Array.from(tb.querySelectorAll('th')).map(h => (h.innerText || '').trim().replace(/\\s+/g, ''));
-        const iD = headers.findIndex(h => h.includes('实际完成'));
-        if (iD >= 0 && tds[iD]) {
-          return parseFloat(tds[iD]);
-        }
-      }
-    }
+    if (!tds.some(c => c === name || c.includes(name))) continue;
+    const tb = tr.closest('.vxe-table');
+    if (!tb) continue;
+    const rect = tb.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) continue;
+    const headers = Array.from(tb.querySelectorAll('th')).map(h => (h.innerText || '').trim().replace(/\\s+/g, ''));
+    const iD = headers.findIndex(h => h.includes('实际完成'));
+    if (iD >= 0 && tds[iD]) return parseFloat(tds[iD]);
   }
   return NaN;
 }`;
@@ -305,7 +314,7 @@ module.exports = {
   ENTER_RECORDS_LIST,
   CLICK_ROW_EDIT,
   READ_EDIT_INNER,
-  CLOSE_INNER_DIALOG,
+  CLOSE_EDIT_DIALOGS,
   READ_IDENTITY,
   IS_LOGIN_PAGE,
   READ_LIST_ROWS,

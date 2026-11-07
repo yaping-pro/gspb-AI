@@ -6,7 +6,7 @@ const {
   SCAN_ALL_DEPARTMENT_GAPS,
   CLICK_DESKTOP,
   READ_EDIT_INNER,
-  CLOSE_INNER_DIALOG,
+  CLOSE_EDIT_DIALOGS,
   READ_IDENTITY,
   IS_LOGIN_PAGE,
   READ_LIST_ROWS,
@@ -22,6 +22,19 @@ const {
   renderPlanMarkdown,
   savePlanArtifacts
 } = require('./plan.js');
+
+/**
+ * 解析轮转时间窗文本（可能为多段：2025-09-01~2025-11-30 / 2026-10-01~2026-10-31）
+ * 取最后一段作为当前记录的有效窗口，避免跨段生成非法日期。
+ * @param {string} text 原始时间窗文本
+ * @returns {{start: string, end: string}|null}
+ */
+function parseRotationWindow(text) {
+  const ranges = String(text || '').match(/\d{4}-\d{2}-\d{2}\s*~\s*\d{4}-\d{2}-\d{2}/g) || [];
+  if (ranges.length === 0) return null;
+  const last = ranges[ranges.length - 1].split('~').map(s => s.trim());
+  return { start: last[0], end: last[1] };
+}
 
 const LOGIN_GUIDE_TEXT = `────────────────────────────────────────────────
 需要你先在浏览器里登录（系统有安全防护，AI 无法代填账号密码）
@@ -181,9 +194,12 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
       throw new Error(`未在手册列表中找到科室 [${target}]（当前 URL: ${curUrl}）`);
     }
 
-    const [start] = (matchedRow.window || '').split('~').map(s => s.trim());
-    if (start && start > today) {
+    const win = parseRotationWindow(matchedRow.window);
+    if (win && win.start > today) {
       throw new Error(`❌ 科室 [${matchedRow.dept}] 尚未开始轮转（时间窗: ${matchedRow.window}，当前时间: ${today}）。根据规培管理纪律，严禁提前补录未来科室！`);
+    }
+    if (win && win.end >= today) {
+      throw new Error(`❌ 科室 [${matchedRow.dept}] 轮转窗口尚未结束（时间窗: ${matchedRow.window}，当前时间: ${today}）。按纪律，轮转窗口未结束的科室一律不补录！`);
     }
 
     if (!matchedRow.status || !matchedRow.status.includes('待提交')) {
@@ -195,51 +211,46 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
     const pastPending = [];
     const futureSkipped = [];
 
+    const seenDept = new Set();
     for (const r of allRows) {
       if (!r.status || !r.status.includes('待提交')) continue;
-      const [start, end] = (r.window || '').split('~').map(s => s.trim());
-      if (!start || !end) continue;
+      if (!r.dept || seenDept.has(r.dept)) continue;
+      seenDept.add(r.dept);
 
-      if (start > today) {
+      const win = parseRotationWindow(r.window);
+      if (!win) continue;
+
+      if (win.start > today) {
         // 严格剔除：尚未开始轮转的未来科室
         futureSkipped.push(r);
-      } else if (today >= start && today <= end) {
-        // 当前正在轮转
+      } else if (win.end >= today) {
+        // 轮转窗口尚未结束（含正在轮转）：按纪律一律不补录
         active.push(r);
-      } else if (end < today) {
-        // 历史已过时间但仍待提交
+      } else {
+        // 历史已结束但仍待提交
         pastPending.push(r);
       }
     }
 
     const uniquePast = [...new Set(pastPending.map(d => d.dept))];
-    if (active.length > 0) {
-      matchedRow = active[0];
-      console.log(`🎯 智能识别到当前正在轮转科室: [${matchedRow.dept}] (时间窗: ${matchedRow.window})`);
-      if (uniquePast.length > 0) {
-        console.log(`ℹ️ 提示：同时检测到已出科但待补录的历史科室: ${uniquePast.join('、')}（如需补录请指定 --dept <科室>）`);
+    if (uniquePast.length === 0) {
+      const notEnded = [...new Set(active.map(d => d.dept))];
+      if (notEnded.length > 0) {
+        console.log(`✅ 检查完成：当前无已结束且待补录的科室。以下科室轮转窗口尚未结束，按纪律不补录：${notEnded.join('、')}`);
+      } else {
+        console.log(`✅ 检查完成：当前无需要补录的科室（未来尚未轮转的 ${futureSkipped.length} 个科室已自动排除，其余历史科室均已提交）。`);
       }
-    } else if (pastPending.length > 0) {
-      matchedRow = pastPending[0];
-      console.log(`🎯 当前无在转科室，智能选定最近已出科待补录科室: [${matchedRow.dept}] (时间窗: ${matchedRow.window})`);
-      if (uniquePast.length > 1) {
-        console.log(`ℹ️ 其他待补录历史科室: ${uniquePast.slice(1).join('、')}（如需补录请指定 --dept <科室>）`);
-      }
-    } else {
-      console.log(`✅ 检查完成：当前无需要补录的科室（未来尚未轮转的 ${futureSkipped.length} 个科室已自动排除，其余历史科室均已提交）。`);
       process.exit(0);
+    }
+    matchedRow = pastPending[0];
+    console.log(`🎯 智能选定已结束待补录科室: [${matchedRow.dept}] (时间窗: ${matchedRow.window})`);
+    if (uniquePast.length > 1) {
+      console.log(`ℹ️ 其他待补录历史科室: ${uniquePast.slice(1).join('、')}（如需补录请指定 --dept <科室>）`);
     }
   }
 
   const dept = matchedRow.dept;
-  const windowObj = { start: '', end: '' };
-  if (matchedRow.window) {
-    const parts = matchedRow.window.split('~').map(s => s.trim());
-    if (parts.length === 2) {
-      windowObj.start = parts[0];
-      windowObj.end = parts[1];
-    }
-  }
+  const windowObj = parseRotationWindow(matchedRow.window) || { start: '', end: '' };
   // 点击行内操作按钮（查看 / 录入）
   const clickRes = await page.evaluate(`(${CLICK_ROW_ACTION})(${JSON.stringify(dept)})`);
   if (!clickRes || !clickRes.startsWith('clicked')) {
@@ -430,24 +441,32 @@ async function runFill(P) {
     // 获取基线实际完成数
     const prevDone = await page.evaluate(`(${GET_ROW_DONE_COUNT})(${JSON.stringify(item.rowName)})`);
 
-    // 点击手动录入
-    const clickRes = await page.evaluate(`(${CLICK_DESKTOP})(${JSON.stringify(item.rowName)})`);
-    if (clickRes !== 'clicked') {
-      throw new Error(`点击 [${item.rowName}] 手动录入失败：${clickRes}`);
-    }
+    // 先关闭残留录入弹窗，避免串台
+    await page.evaluate(`(${CLOSE_EDIT_DIALOGS})(5)`);
+    await page.waitForTimeout(300);
 
-    // 等待弹窗就绪
+    // 点击手动录入（弹窗偶发慢渲染或残留弹窗遮挡时，清理后重试一次）
     let dialogReady = false;
-    const dialogStart = Date.now();
-    while (Date.now() - dialogStart < 10000) {
-      const r = await page.evaluate(READ_EDIT_INNER);
-      let parsed = null;
-      try { parsed = JSON.parse(r); } catch (e) {}
-      if (parsed && !parsed.error) {
-        dialogReady = true;
-        break;
+    for (let attempt = 1; attempt <= 3 && !dialogReady; attempt++) {
+      const clickRes = await page.evaluate(`(${CLICK_DESKTOP})(${JSON.stringify(item.rowName)})`);
+      if (clickRes !== 'clicked') {
+        throw new Error(`点击 [${item.rowName}] 手动录入失败：${clickRes}`);
       }
-      await page.waitForTimeout(500);
+      const dialogStart = Date.now();
+      while (Date.now() - dialogStart < 12000) {
+        const r = await page.evaluate(`(${READ_EDIT_INNER})(${JSON.stringify(item.rowName)})`);
+        let parsed = null;
+        try { parsed = JSON.parse(r); } catch (e) {}
+        if (parsed && !parsed.error) {
+          dialogReady = true;
+          break;
+        }
+        await page.waitForTimeout(400);
+      }
+      if (!dialogReady) {
+        await page.evaluate(`(${CLOSE_EDIT_DIALOGS})(5)`);
+        await page.waitForTimeout(800);
+      }
     }
     if (!dialogReady) {
       throw new Error(`打开录入弹窗超时（项目：${item.rowName}）`);
@@ -455,6 +474,7 @@ async function runFill(P) {
 
     // 填入四项必填
     const formData = {
+      rowName: item.rowName,
       kind: item.kind,
       date: item.date,
       name: item.name,
@@ -464,7 +484,7 @@ async function runFill(P) {
     await page.evaluate(`(${FILL_EDIT_FORM})(${JSON.stringify(formData)})`);
 
     // 回读逐字比对
-    const readBackStr = await page.evaluate(READ_EDIT_INNER);
+    const readBackStr = await page.evaluate(`(${READ_EDIT_INNER})(${JSON.stringify(item.rowName)})`);
     let readBack = {};
     try { readBack = JSON.parse(readBackStr); } catch (e) {}
 
@@ -473,7 +493,7 @@ async function runFill(P) {
                      (readBack.date !== item.date) ||
                      (readBack.diagOrOp !== formData.diagOrOp);
     if (mismatch) {
-      await page.evaluate(CLOSE_INNER_DIALOG);
+      await page.evaluate(`(${CLOSE_EDIT_DIALOGS})(5)`);
       throw new Error(`表单回读校验不一致（项目：${item.rowName}，期望：${JSON.stringify(formData)}，实际：${readBackStr}）`);
     }
 
@@ -484,7 +504,7 @@ async function runFill(P) {
     }
 
     // 提交
-    const subRes = await page.evaluate(CLICK_INNER_SUBMIT);
+    const subRes = await page.evaluate(`(${CLICK_INNER_SUBMIT})(${JSON.stringify(item.rowName)})`);
     if (subRes !== 'submitted') {
       throw new Error(`点击提交失败: ${subRes}`);
     }
@@ -492,14 +512,32 @@ async function runFill(P) {
     // 等待弹窗关闭
     const closeStart = Date.now();
     while (Date.now() - closeStart < 10000) {
-      const isOpen = await page.evaluate(IS_INNER_DIALOG_OPEN);
+      const isOpen = await page.evaluate(`(${IS_INNER_DIALOG_OPEN})(${JSON.stringify(item.rowName)})`);
       if (!isOpen) break;
       await page.waitForTimeout(500);
     }
 
-    // 重新扫描校验实际完成例数 +1
-    await page.waitForTimeout(1000);
-    const newDone = await page.evaluate(`(${GET_ROW_DONE_COUNT})(${JSON.stringify(item.rowName)})`);
+    // 重新扫描校验实际完成例数 +1（服务端计数存在 1~5s 延迟，需轮询而非单次读取）
+    let newDone = prevDone;
+    const countStart = Date.now();
+    while (Date.now() - countStart < 12000) {
+      await page.waitForTimeout(500);
+      newDone = await page.evaluate(`(${GET_ROW_DONE_COUNT})(${JSON.stringify(item.rowName)})`);
+      if (isNaN(prevDone) || isNaN(newDone)) break;
+      if (newDone >= prevDone + 1) break;
+    }
+    // 页面表格计数有时不随提交即时刷新：重载录入页后再校验一次
+    if (!isNaN(prevDone) && !isNaN(newDone) && newDone < prevDone + 1) {
+      const curUrl = await page.evaluate(() => location.href);
+      await page.goto(curUrl);
+      await page.waitForTimeout(2500);
+      const reStart = Date.now();
+      while (Date.now() - reStart < 10000) {
+        newDone = await page.evaluate(`(${GET_ROW_DONE_COUNT})(${JSON.stringify(item.rowName)})`);
+        if (isNaN(newDone) || newDone >= prevDone + 1) break;
+        await page.waitForTimeout(500);
+      }
+    }
     if (!isNaN(prevDone) && !isNaN(newDone)) {
       if (newDone < prevDone + 1) {
         throw new Error(`提交后实际完成数未增加（项目：${item.rowName}，前值：${prevDone}，当前：${newDone}）`);
@@ -565,6 +603,7 @@ async function runVerify(P) {
 }
 
 module.exports = {
+  parseRotationWindow,
   loadKyglConfig,
   getTaskAndPage,
   ensureLogin,
