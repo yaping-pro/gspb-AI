@@ -104,6 +104,7 @@ git clone https://cnb.cool/tensor-core/gspb-AI.git ~/Projects/gspb-AI && ~/Proje
 - **绝不越权**：程序全程仅通过点击 `手动录入`、`提交`、`退出` 完成表单填写，**严禁且绝不触碰** `撤回`、`提交审批`、`删除` 等任何可能破坏既有数据的按钮。
 - **临床合规底线**：绝不提前填报未来尚未轮转的科室，保障教学培训数据真实合规。
 - **本地留痕**：所有的执行计划与填报断点记录均保存在本地目录 `~/.cache/gspb-AI/<工号>/<记录id>/` 下，绝不上传任何外部服务器。
+- **登录态快照（可选）**：`gspb session --save` 可把当前账号的登录 cookie 存入 **macOS Keychain**（服务名 `gspb-AI-session`，键为工号），本地只落元数据索引 `~/.config/gspb-AI/sessions.json`（0600，不含 cookie 值）。切回已保存的账号用 `gspb session --restore <工号>`，免二次短信登录；服务端会话若已过期会明确报错并要求重新登录。
 - **脱敏合规模型**：住院号与患者姓名基于统计聚合号段模型加权生成，不发布也不包含任何真实患者样本号码；支持通过 `~/.config/gspb-AI/blacklist.csv` 注入个人防碰撞黑名单。
 
 ---

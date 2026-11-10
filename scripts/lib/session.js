@@ -17,6 +17,12 @@ const {
   GET_ROW_DONE_COUNT
 } = require('./scan.js');
 const {
+  saveSnapshot,
+  loadSnapshot,
+  applySnapshot,
+  listSnapshots
+} = require('./sessionstore.js');
+const {
   buildExecutionPlan,
   renderQuotaSummary,
   renderPlanMarkdown,
@@ -124,6 +130,16 @@ async function ensureLogin(task, page, options = {}) {
       try { fs.rmSync(promptFile, { force: true }); } catch (e) {}
     }
     console.log(`已登录：${status.identity}`);
+    // 登录态自动留档：每次成功识别身份就把 cookie 快照写入 Keychain，避免再次丢会话
+    const staffId = (status.identity.match(/【(.*?)】/) || [])[1];
+    if (staffId) {
+      try {
+        const r = await saveSnapshot(page, staffId);
+        console.log(`（会话快照已更新：${staffId}，cookie ${r.count} 条）`);
+      } catch (e) {
+        console.log(`（会话快照更新失败，不阻断流程：${e.message}）`);
+      }
+    }
     return status.identity;
   }
 
@@ -584,6 +600,67 @@ async function runFill(P) {
   process.exit(0);
 }
 
+
+/**
+ * 会话快照流程：保存 / 恢复 / 列出各工号的登录态（cookie 存 macOS Keychain）
+ * @param {Object} P 运行参数 { action, targetId, root }
+ */
+async function runSession(P) {
+  if (P.action === 'list') {
+    const rows = listSnapshots();
+    if (rows.length === 0) {
+      console.log('尚无已保存的会话快照。登录后用  gspb session --save  保存当前账号。');
+      process.exit(0);
+    }
+    console.log('### 已保存的登录态快照（cookie 存 Keychain，索引文件不含密钥）');
+    console.log('');
+    console.log('| 工号 | 保存时间 | cookie 数 | 最早过期 |');
+    console.log('| :--- | :--- | :---: | :--- |');
+    for (const r of rows) {
+      console.log(`| ${r.staffId} | ${r.savedAt} | ${r.count} | ${r.expiresAt || '会话级'} |`);
+    }
+    console.log('');
+    console.log(`索引文件: ${require('./sessionstore.js').indexFilePath()}`);
+    process.exit(0);
+  }
+
+  const { task, page } = await getTaskAndPage();
+
+  if (P.action === 'save') {
+    const identity = await ensureLogin(task, page, P);
+    const staffId = (identity.match(/【(.*?)】/) || [])[1];
+    if (!staffId) throw new Error(`无法从身份 [${identity}] 解析工号`);
+    const r = await saveSnapshot(page, staffId);
+    console.log(`已保存会话快照：${staffId}（cookie ${r.count} 条，Keychain 服务 \`gspb-AI-session\`）`);
+    if (r.expiresAt) console.log(`最早过期时间：${r.expiresAt}`);
+    process.exit(0);
+  }
+
+  if (P.action === 'restore') {
+    if (!P.targetId) throw new Error('缺少工号：gspb session --restore <工号>');
+    const snap = loadSnapshot(P.targetId);
+    const r = await applySnapshot(page, snap);
+    const kygl = loadKyglConfig(P.root);
+    await page.goto(kygl.entryUrl);
+    await page.waitForTimeout(3000);
+    const identity = await page.evaluate(READ_IDENTITY);
+    console.log(`已恢复 ${snap.staffId} 的会话：清理旧 cookie ${r.removed} 条，写回 ${r.restored} 条（快照时间 ${snap.savedAt}）`);
+    if (identity) {
+      console.log(`当前身份：${identity}`);
+      if (!identity.includes(`【${snap.staffId}】`)) {
+        console.error(`⚠️ 恢复后身份与快照不一致（期望 ${snap.staffId}，实际 ${identity}），可能服务端会话已失效。`);
+        process.exit(1);
+      }
+    } else {
+      console.error('⚠️ 恢复后未检测到登录态，服务端会话可能已过期，需要重新短信登录。');
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+
+  throw new Error(`未知 session 动作: ${P.action}`);
+}
+
 /**
  * 校验与对账流程：重新扫描并输出达标情况
  * @param {Object} P 运行参数
@@ -623,5 +700,6 @@ module.exports = {
   resolveRecord,
   runPlan,
   runFill,
-  runVerify
+  runVerify,
+  runSession
 };

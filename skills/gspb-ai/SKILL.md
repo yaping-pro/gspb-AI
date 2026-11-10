@@ -34,6 +34,11 @@ description: 规培轮转手册病种与操作缺口补录。当用户说「帮�
 ## CLI 常用命令
 
 ```bash
+# 0. 会话快照（可选）：保存当前登录态 / 切回已保存账号 / 列出快照
+bin/gspb session --save
+bin/gspb session --restore G1096
+bin/gspb session --list
+
 # 1. 检查或引导登录
 bin/gspb login
 

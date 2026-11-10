@@ -32,6 +32,8 @@ try {
     await session.runFill(P);
   } else if (P.mode === 'verify') {
     await session.runVerify(P);
+  } else if (P.mode === 'session') {
+    await session.runSession(P);
   } else {
     console.error(`gspb: 未知运行模式 [${P.mode}]`);
     process.exit(2);

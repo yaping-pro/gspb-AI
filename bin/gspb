@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 gspb-AI: 跨 Harness 规培手册补录工具
 
 用法:
-  gspb [login|plan|fill|verify] [选项]
+  gspb [login|plan|fill|verify|session] [选项]
   gspb --mode <模式> [选项]
 
 子命令 / 模式:
@@ -16,6 +16,10 @@ gspb-AI: 跨 Harness 规培手册补录工具
   plan      扫描缺口，生成补录计划并输出配额汇总与明细对账表
   fill      按照审阅通过的计划文件执行表单补录
   verify    复查科室配额完成情况，验证是否 100% 达标
+  session   保存/恢复/列出各工号登录态快照（cookie 存 macOS Keychain）
+            gspb session --save              保存当前登录账号
+            gspb session --restore <工号>    切回该工号，无需二次短信登录
+            gspb session --list              列出已保存快照
 
 选项:
   -d, --dept <科室>         目标轮转科室名称（缺省：自动选择已结束且待补录的科室）
@@ -35,6 +39,8 @@ gspb-AI: 跨 Harness 规培手册补录工具
 #USAGE
 
 MODE=""
+SESSION_ACTION=""
+TARGET_ID=""
 DEPT=""
 WINDOW=""
 PLAN_PATH=""
@@ -44,9 +50,18 @@ CLOSE_SPACE="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    login|plan|fill|verify)
+    login|plan|fill|verify|session)
       MODE="$1"
       shift
+      ;;
+    --save|--list)
+      SESSION_ACTION="${1#--}"
+      shift
+      ;;
+    --restore)
+      SESSION_ACTION="restore"
+      TARGET_ID="$2"
+      shift 2
       ;;
     -m|--mode)
       MODE="$2"
@@ -107,7 +122,9 @@ JSON_PARAMS=$(jq -nc \
   --arg listUrl "$LIST_URL" \
   --argjson openCsv "$OPEN_CSV" \
   --argjson close "$CLOSE_SPACE" \
-  '{root: $root, mode: $mode, dept: $dept, window: $window, planPath: $planPath, listUrl: $listUrl, openCsv: $openCsv, close: $close}')
+  --arg action "$SESSION_ACTION" \
+  --arg targetId "$TARGET_ID" \
+  '{root: $root, mode: $mode, dept: $dept, window: $window, planPath: $planPath, listUrl: $listUrl, openCsv: $openCsv, close: $close, action: $action, targetId: $targetId}')
 
 mkdir -p "$HOME/.cache/gspb-AI"
 echo "$JSON_PARAMS" > "$HOME/.cache/gspb-AI/params.json"
