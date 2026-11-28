@@ -72,10 +72,13 @@ async function getTaskAndPage() {
   const found = spaces.find(s => s.name === 'gspb-AI');
   let task = null;
   if (found) {
-    if (found.ownership === 'agentDelegatedToUser') {
+    if (found.ownership === 'agent') {
+      task = await taskSpace(found.id);
+    } else if (found.ownership === 'agentDelegatedToUser') {
       task = await takeOverTaskSpace(found.id);
     } else {
-      task = await taskSpace(found.id);
+      // 空间仍存在但任务已结束（用户已接管或此前 finish）：重新认领后继续
+      task = await claimTaskSpace(found.id);
     }
   } else {
     task = await taskSpace('gspb-AI');
