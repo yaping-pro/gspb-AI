@@ -52,7 +52,7 @@ function buildExecutionPlan(unmetInput = [], windowInput = {}, targetCount = nul
 
   for (const row of rows) {
     if (quotaRemaining <= 0) break;
-    const rowGap = row.gap != null ? row.gap : Math.max(0, row.quota - (r.done || 0));
+    const rowGap = row.gap != null ? row.gap : Math.max(0, row.quota - (row.done || 0));
     const allocate = Math.min(rowGap, quotaRemaining);
     for (let i = 0; i < allocate; i++) {
       const seq = items.length + 1;

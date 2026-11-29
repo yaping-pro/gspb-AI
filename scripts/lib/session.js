@@ -30,16 +30,53 @@ const {
 } = require('./plan.js');
 
 /**
- * 解析轮转时间窗文本（可能为多段：2025-09-01~2025-11-30 / 2026-10-01~2026-10-31）
- * 取最后一段作为当前记录的有效窗口，避免跨段生成非法日期。
+ * 解析轮转时间窗文本中的全部分段（可能为多段：2025-09-01~2025-11-30 / 2026-10-01~2026-10-31）
+ * @param {string} text 原始时间窗文本
+ * @returns {Array<{start: string, end: string}>}
+ */
+function parseRotationSegments(text) {
+  const ranges = String(text || '').match(/\d{4}-\d{2}-\d{2}\s*~\s*\d{4}-\d{2}-\d{2}/g) || [];
+  return ranges.map(r => {
+    const parts = r.split('~').map(s => s.trim());
+    return { start: parts[0], end: parts[1] };
+  });
+}
+
+/**
+ * 兼容旧行为：取最后一段。
  * @param {string} text 原始时间窗文本
  * @returns {{start: string, end: string}|null}
  */
 function parseRotationWindow(text) {
-  const ranges = String(text || '').match(/\d{4}-\d{2}-\d{2}\s*~\s*\d{4}-\d{2}-\d{2}/g) || [];
-  if (ranges.length === 0) return null;
-  const last = ranges[ranges.length - 1].split('~').map(s => s.trim());
-  return { start: last[0], end: last[1] };
+  const segs = parseRotationSegments(text);
+  return segs.length ? segs[segs.length - 1] : null;
+}
+
+/**
+ * 计算轮转窗口的补录口径（roadmap v2）：
+ * - mode=ended：任一历史分段已结束（end < today）→ 取最晚结束的分段作为有效窗口
+ * - mode=active：无已结束分段但当前处于某分段内（在册）→ 有效窗口截止到今天，避免未来日期
+ * - mode=future：所有分段均未开始 → 不补录
+ * @param {string} text 原始时间窗文本
+ * @param {string} today YYYY-MM-DD
+ * @returns {{segments: Array, effective: {start: string, end: string}|null, mode: string}}
+ */
+function resolveRotationPolicy(text, today) {
+  const segments = parseRotationSegments(text);
+  if (segments.length === 0) {
+    return { segments, effective: null, mode: 'unknown' };
+  }
+  const ended = segments
+    .filter(s => s.end < today)
+    .sort((a, b) => b.end.localeCompare(a.end));
+  if (ended.length > 0) {
+    return { segments, effective: ended[0], mode: 'ended' };
+  }
+  const active = segments.find(s => s.start <= today && s.end >= today);
+  if (active) {
+    return { segments, effective: { start: active.start, end: today }, mode: 'active' };
+  }
+  return { segments, effective: null, mode: 'future' };
 }
 
 const LOGIN_GUIDE_TEXT = `────────────────────────────────────────────────
@@ -203,6 +240,7 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
 
   const today = new Date().toISOString().slice(0, 10);
   let matchedRow = null;
+  let eligible = [];
 
   // 1. 若用户显式指定了具体科室：严格校验该科室是否尚未开始轮转、是否处于待提交状态
   if (requestedDept && requestedDept.trim()) {
@@ -213,20 +251,23 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
       throw new Error(`未在手册列表中找到科室 [${target}]（当前 URL: ${curUrl}）`);
     }
 
-    const win = parseRotationWindow(matchedRow.window);
-    if (win && win.start > today) {
+    const pol = resolveRotationPolicy(matchedRow.window, today);
+    if (!pol.effective) {
       throw new Error(`❌ 科室 [${matchedRow.dept}] 尚未开始轮转（时间窗: ${matchedRow.window}，当前时间: ${today}）。根据规培管理纪律，严禁提前补录未来科室！`);
     }
-    if (win && win.end >= today) {
-      throw new Error(`❌ 科室 [${matchedRow.dept}] 轮转窗口尚未结束（时间窗: ${matchedRow.window}，当前时间: ${today}）。按纪律，轮转窗口未结束的科室一律不补录！`);
+    if (pol.mode === 'active') {
+      console.log(`ℹ️ 科室 [${matchedRow.dept}] 仍在轮转中，按在册口径纳入，补录日期不晚于今天（${today}）。`);
+    } else {
+      console.log(`ℹ️ 科室 [${matchedRow.dept}] 已结束轮转，按分段 ${pol.effective.start}~${pol.effective.end} 补录。`);
     }
 
     if (!matchedRow.status || !matchedRow.status.includes('待提交')) {
       throw new Error(`❌ 科室 [${matchedRow.dept}] 当前状态为 [${matchedRow.status || '无状态'}]，非待提交状态，已停止。`);
     }
+    eligible = [matchedRow.dept];
   } else {
-    // 2. 若用户未显式指定科室（如直接触发「帮我补录轮转手册」）：智能按时间窗与状态过滤
-    const active = [];
+    // 2. 若用户未显式指定科室（如直接触发「帮我补录轮转手册」）：纳入已结束分段与在册（当前轮转中）科室
+    const activePending = [];
     const pastPending = [];
     const futureSkipped = [];
 
@@ -236,40 +277,41 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
       if (!r.dept || seenDept.has(r.dept)) continue;
       seenDept.add(r.dept);
 
-      const win = parseRotationWindow(r.window);
-      if (!win) continue;
-
-      if (win.start > today) {
-        // 严格剔除：尚未开始轮转的未来科室
+      const pol = resolveRotationPolicy(r.window, today);
+      if (!pol.effective) {
         futureSkipped.push(r);
-      } else if (win.end >= today) {
-        // 轮转窗口尚未结束（含正在轮转）：按纪律一律不补录
-        active.push(r);
+      } else if (pol.mode === 'active') {
+        activePending.push(r);
       } else {
-        // 历史已结束但仍待提交
         pastPending.push(r);
       }
     }
 
     const uniquePast = [...new Set(pastPending.map(d => d.dept))];
-    if (uniquePast.length === 0) {
-      const notEnded = [...new Set(active.map(d => d.dept))];
-      if (notEnded.length > 0) {
-        console.log(`✅ 检查完成：当前无已结束且待补录的科室。以下科室轮转窗口尚未结束，按纪律不补录：${notEnded.join('、')}`);
-      } else {
-        console.log(`✅ 检查完成：当前无需要补录的科室（未来尚未轮转的 ${futureSkipped.length} 个科室已自动排除，其余历史科室均已提交）。`);
-      }
+    const uniqueActive = [...new Set(activePending.map(d => d.dept))];
+    eligible = [...uniquePast, ...uniqueActive];
+    if (uniquePast.length === 0 && uniqueActive.length === 0) {
+      console.log(`✅ 检查完成：当前无需要补录的科室（未来尚未轮转的 ${futureSkipped.length} 个科室已自动排除，其余科室均已提交）。`);
       process.exit(0);
     }
-    matchedRow = pastPending[0];
-    console.log(`🎯 智能选定已结束待补录科室: [${matchedRow.dept}] (时间窗: ${matchedRow.window})`);
-    if (uniquePast.length > 1) {
-      console.log(`ℹ️ 其他待补录历史科室: ${uniquePast.slice(1).join('、')}（如需补录请指定 --dept <科室>）`);
+    if (uniquePast.length > 0) {
+      matchedRow = pastPending[0];
+      console.log(`🎯 智能选定已结束待补录科室: [${matchedRow.dept}] (时间窗: ${matchedRow.window})`);
+      if (uniquePast.length > 1) {
+        console.log(`ℹ️ 其他待补录历史科室: ${uniquePast.slice(1).join('、')}（如需补录请指定 --dept <科室>）`);
+      }
+    } else {
+      matchedRow = activePending[0];
+      console.log(`🎯 智能选定在册待补录科室: [${matchedRow.dept}] (时间窗: ${matchedRow.window})`);
+      if (uniqueActive.length > 1) {
+        console.log(`ℹ️ 其他在册待补录科室: ${uniqueActive.slice(1).join('、')}（如需补录请指定 --dept <科室>）`);
+      }
     }
   }
 
   const dept = matchedRow.dept;
-  const windowObj = parseRotationWindow(matchedRow.window) || { start: '', end: '' };
+  const policy = resolveRotationPolicy(matchedRow.window, today);
+  const windowObj = policy.effective || { start: '', end: '' };
   // 点击行内操作按钮（查看 / 录入）
   const clickRes = await page.evaluate(`(${CLICK_ROW_ACTION})(${JSON.stringify(dept)})`);
   if (!clickRes || !clickRes.startsWith('clicked')) {
@@ -348,7 +390,8 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
     recordId,
     window: windowObj,
     identity: curIdentity || expectedIdentity,
-    dept
+    dept,
+    eligible
   };
 }
 
@@ -359,18 +402,27 @@ async function resolveRecord(page, requestedDept, listUrl, root, expectedIdentit
 async function runPlan(P) {
   const { task, page } = await getTaskAndPage();
   const identity = await ensureLogin(task, page, P);
-  const resolved = await resolveRecord(page, P.dept, P.listUrl, P.root, identity);
-  const dept = resolved.dept;
-  const gapsStr = await page.evaluate(SCAN_ALL_DEPARTMENT_GAPS);
-  let scan = null;
-  try {
-    scan = JSON.parse(gapsStr);
-  } catch (e) {
-    throw new Error(`解析缺口扫描结果失败: ${gapsStr}`);
+  let resolved = await resolveRecord(page, P.dept, P.listUrl, P.root, identity);
+  let dept = resolved.dept;
+  const parseScan = (s) => {
+    try { return JSON.parse(s); } catch (e) { throw new Error(`解析缺口扫描结果失败: ${s}`); }
+  };
+  let scan = parseScan(await page.evaluate(SCAN_ALL_DEPARTMENT_GAPS));
+
+  // 自动模式下，逐个检查候选科室，跳过已达标的科室，直到找到真实缺口
+  if (!(P.dept && P.dept.trim())) {
+    const queue = (resolved.eligible || []).slice(1);
+    while (scan.totalGap === 0 && queue.length > 0) {
+      const nextDept = queue.shift();
+      console.log(`ℹ️ 科室 [${dept}] 已达标，继续检查 [${nextDept}]`);
+      resolved = await resolveRecord(page, nextDept, P.listUrl, P.root, identity);
+      dept = resolved.dept;
+      scan = parseScan(await page.evaluate(SCAN_ALL_DEPARTMENT_GAPS));
+    }
   }
 
   if (!scan || scan.totalGap === 0) {
-    console.log('该科室已全部 100% 达标，无需补录。');
+    console.log('所有候选科室均已 100% 达标，无需补录。');
     process.exit(0);
   }
 
@@ -697,6 +749,8 @@ async function runVerify(P) {
 
 module.exports = {
   parseRotationWindow,
+  parseRotationSegments,
+  resolveRotationPolicy,
   loadKyglConfig,
   getTaskAndPage,
   ensureLogin,
